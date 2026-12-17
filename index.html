@@ -409,6 +409,7 @@
         <div id="homeCalendar" class="date-card">月間カレンダーを取得しています...</div>
 
         <button onclick="showBooking()">空き枠を見て仮予約する</button>
+        <button class="secondary" onclick="showCancellations()">自分の予約・キャンセル</button>
 
         <h2>登録車両</h2>
         ${vehiclesHtml}
@@ -1014,8 +1015,7 @@
               持込部品：${escapeHtml(r.parts_brought)}<br>
               補足：${escapeHtml(r.customer_message)}<br>
 
-              <button class="danger" onclick="cancelReservation('${escapeAttr(r.reservation_id)}', 'release')">キャンセルして枠を開放する</button>
-              <button class="secondary" onclick="cancelReservation('${escapeAttr(r.reservation_id)}', 'keep_blocked')">キャンセルするが枠は閉めたままにする</button>
+              <button class="danger" onclick="showCancellations('${escapeAttr(r.reservation_id)}')">枠を選んでキャンセル</button>
             </div>
           `).join('')
         : '<div class="date-card">現在有効な予約はありません。</div>';
@@ -1029,7 +1029,7 @@
 
         <h2>予約管理</h2>
         <div class="small">
-          お客様から公式LINEでキャンセル依頼があった場合、内容確認後にここからキャンセル処理してください。<br>
+          対象の予約を確認し、取り消す時間枠を選んでください。<br>
           スプレッドシートを直接編集せず、この画面から操作する運用を推奨します。
         </div>
         ${activeHtml}
@@ -1196,65 +1196,93 @@
       }
     }
 
-    async function cancelReservation(reservationId, cancelSlotHandling) {
-      const handlingLabel = cancelSlotHandling === 'keep_blocked'
-        ? 'キャンセルしますが、この時間帯は予約不可のままにします。'
-        : 'キャンセルして、この時間帯を空き枠に戻します。';
-
-      const reason = prompt(
-        `${handlingLabel}\n\nキャンセル理由・メモを入力してください。`,
-        ''
-      );
-
-      if (reason === null) {
-        return;
-      }
-
-      const confirmMessage = cancelSlotHandling === 'keep_blocked'
-        ? 'この予約をキャンセルし、枠は閉めたままにしますか？'
-        : 'この予約をキャンセルし、枠を開放しますか？';
-
-      if (!confirm(confirmMessage)) {
-        return;
-      }
-
-      try {
-        app.className = 'status';
-        app.innerHTML = 'キャンセル処理中です...';
-
-        const response = await jsonp(API_URL, {
-          action: 'cancelReservation',
-          lineUserId: lineProfile.userId,
-          reservationId,
-          cancelSlotHandling,
-          reason
-        });
-
-        if (!response.ok) {
-          throw new Error(JSON.stringify(response, null, 2));
-        }
-
-        const slotHandlingLabel = response.cancel_slot_handling === 'keep_blocked'
-          ? '枠は閉めたまま'
-          : '枠を開放';
-
-        app.className = 'status';
-        app.innerHTML = `
-          <strong>キャンセル処理が完了しました</strong><br><br>
-          予約ID：${escapeHtml(response.reservation_id)}<br>
-          状態：${escapeHtml(response.status)}<br>
-          枠の扱い：${escapeHtml(slotHandlingLabel)}<br>
-          Googleカレンダー：${response.calendarDeleteResult && response.calendarDeleteResult.ok ? '削除済みまたは対象なし' : '削除失敗'}<br>
-          お客様へのLINE通知：${response.lineNotification && response.lineNotification.ok ? '送信済み' : '送信失敗'}<br><br>
-
-          <button onclick="showAdminDashboard()">管理者画面に戻る</button>
-          <button class="secondary" onclick="renderHome()">ホームに戻る</button>
-        `;
-
-      } catch (error) {
-        renderError(error);
-      }
+    async function cancelRequest(data) {
+      const token = liff.getAccessToken();
+      if (!token) throw Error();
+      const response = await fetch(API_URL, {
+        method:'POST', headers:{'Content-Type':'text/plain;charset=UTF-8'},
+        body:JSON.stringify({...data, token})
+      });
+      return response.json();
     }
+
+    async function showCancellations(id = '') {
+      const admin = Boolean(id);
+      app.innerHTML = '<p>予約を確認中です…</p>';
+      const back = document.createElement('button');
+      back.className = 'secondary';
+      back.textContent = admin ? '管理者画面に戻る' : 'ホームに戻る';
+      back.onclick = () => admin ? showAdminDashboard() : renderHome();
+      try {
+        const data = await cancelRequest({action:'listCancellations',admin,id});
+        app.innerHTML = '<h2>予約の確認・キャンセル</h2>';
+        if (!data.ok) throw Error();
+        if (!data.items.length) app.insertAdjacentHTML('beforeend','<p>表示できる予約がありません。予約が見つからない場合は公式LINEでご相談ください。</p>');
+        for (const c of data.items) {
+          const box = document.createElement('section');
+          box.className = 'card';
+          app.append(box);
+          const heading = document.createElement('strong');
+          heading.textContent = c.date+'　'+c.status+'　'+c.id;
+          box.append(heading);
+          const choices = c.slots.map(s => {
+            const label = document.createElement('label');
+            label.style.cssText = 'display:block;padding:12px 0';
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            check.style.width = 'auto';
+            check.disabled = !c.allowed;
+            label.append(check,'　'+s.label);
+            box.append(label);
+            return {check,s};
+          });
+          if (!admin) {
+            const limit = document.createElement('p');
+            limit.textContent = c.allowed ? 'キャンセル期限　'+c.deadline : '期限を過ぎています。公式LINEでご相談ください。';
+            box.append(limit);
+          }
+          if (!c.allowed) continue;
+          const block = document.createElement('input');
+          block.type='checkbox';
+          block.style.width='auto';
+          if (admin) {
+            const label = document.createElement('label');
+            label.append(block,' 取消後も枠を閉める');
+            box.append(label);
+          }
+          const submit = document.createElement('button');
+          submit.className = 'danger';
+          submit.textContent = '選択した枠をキャンセル';
+          submit.onclick = async () => {
+            const selected = choices.filter(x=>x.check.checked).map(x=>x.s);
+            if (!selected.length) return alert('取り消す枠を選んでください。');
+            const keep = c.slots.filter(s=>!selected.includes(s));
+            const times = a=>a.map(s=>s.label).join(' / ');
+            const reason = admin ? prompt('取消理由・メモ（任意）','') : '';
+            if (reason === null || !confirm(c.date+' '+c.id+'\n取消：'+times(selected)+'\n残り：'+(times(keep)||'なし（全枠取消）')+'\n'+(block.checked?'枠を閉めたままにします。\n':'')+'キャンセルを確定しますか？')) return;
+            app.textContent = '処理中です…';
+            try {
+              const res = await cancelRequest({action:'cancelSelected',admin,id:c.id,status:c.status,
+                expected:c.slots.map(s=>s.id).join(','),ids:selected.map(s=>s.id),
+                mode:block.checked?'keep_blocked':'release',reason});
+              app.style.whiteSpace = '';
+              const message = document.createElement('p');
+              message.style.whiteSpace = 'pre-line';
+              message.textContent = res.message;
+              app.replaceChildren(message);
+            } catch {
+              app.textContent = '処理結果を確認できません。再度予約状況をご確認ください。';
+            }
+            app.append(back);
+          };
+          box.append(submit);
+        }
+      } catch {
+        app.textContent = '予約を取得できません。LINEから開き直すか、公式LINEでご相談ください。';
+      }
+      app.append(back);
+    }
+
 
     
     function formatPolicy(policy) {
