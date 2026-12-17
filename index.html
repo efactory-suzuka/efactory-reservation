@@ -784,6 +784,7 @@
         const buttons = groups[dateLabel].map(s => `
           <button class="slot" id="slot-${escapeAttr(s.slot_id)}" onclick="toggleSlot('${escapeAttr(s.slot_id)}')">
             ${escapeHtml(s.start_time)}〜${escapeHtml(s.end_time)}
+            ${s.priority ? '<br><strong>優先申請・要調整</strong>' : ''}
           </button>
         `).join('');
 
@@ -907,10 +908,12 @@
         }
 
         app.className = 'status';
+        const priority = currentOpenSlots.filter(s => s.priority && selectedSlotIds.includes(s.slot_id));
+        if (priority.length && !confirm('優先申請・要調整\n' + priority.map(s=>s.date+' '+s.start_time+'〜'+s.end_time).join('\n')+'\n確定前の予約が入っています。管理者が調整し、承認後に確定します。申請しますか？')) return;
         app.innerHTML = '仮予約を登録しています...';
 
-        const response = await jsonp(API_URL, {
-          action: 'createReservation',
+        const response = await (priority.length ? cancelRequest : data=>jsonp(API_URL,data))({
+          action: priority.length ? 'priorityBooking' : 'createReservation',
           lineUserId: lineProfile.userId,
           vehicleId,
           menuId,
@@ -973,7 +976,10 @@
       }
     }
 
+    const pendingReviews = new Map();
     function renderAdminDashboard(pending, activeReservations) {
+      pendingReviews.clear();
+      pending.forEach(r=>pendingReviews.set(r.reservation_id,r));
       app.className = 'status';
 
       const pendingHtml = pending.length
@@ -982,6 +988,7 @@
               <strong>${escapeHtml(r.date)}（${escapeHtml(r.weekday_jp)}） ${escapeHtml(r.start_time)}〜${escapeHtml(r.end_time)}</strong><br>
               選択枠：${escapeHtml(r.selected_slots_label || '')}<br>
               予約ID：${escapeHtml(r.reservation_id)}<br>
+              ${r.overlap ? '<div class="warning"><strong>'+(r.needsReview?'重複・要調整':'並行承認済')+'</strong><br>'+escapeHtml(r.overlap)+'</div>' : ''}
               お客様：${escapeHtml(r.customer_name)} 様<br>
               会員種別：${escapeHtml(r.member_type)}<br>
               車両：${escapeHtml(r.vehicle_name)}<br>
@@ -1005,6 +1012,7 @@
               <strong>${escapeHtml(r.date)}（${escapeHtml(r.weekday_jp)}） ${escapeHtml(r.start_time)}〜${escapeHtml(r.end_time)}</strong><br>
               選択枠：${escapeHtml(r.selected_slots_label || '')}<br>
               予約ID：${escapeHtml(r.reservation_id)}<br>
+              ${r.overlap ? '<div class="warning"><strong>'+(r.needsReview?'重複・要調整':'並行承認済')+'</strong><br>'+escapeHtml(r.overlap)+'</div>' : ''}
               状態：${escapeHtml(r.status)}<br>
               お客様：${escapeHtml(r.customer_name)} 様<br>
               会員種別：${escapeHtml(r.member_type)}<br>
@@ -1110,7 +1118,9 @@
         ? 'この予約を承認し、この時間帯を追加受付可能にしますか？'
         : 'この予約を承認し、この時間帯を締め切りますか？';
 
-      if (!confirm(label)) {
+      const entry = pendingReviews.get(reservationId);
+      const review = entry?.review || '';
+      if (!confirm((review ? '重複・要調整\n'+entry.overlap+'\n既存予約を残して並行対応しますか？\n' : '')+label)) {
         return;
       }
 
@@ -1118,15 +1128,17 @@
         app.className = 'status';
         app.innerHTML = '承認処理中です...';
 
-        const response = await jsonp(API_URL, {
-          action: 'approveReservation',
+        const response = await (review ? cancelRequest : data=>jsonp(API_URL,data))({
+          action: review ? 'priorityApprove' : 'approveReservation',
+          review,
           lineUserId: lineProfile.userId,
           reservationId,
           slotHandling
         });
 
         if (!response.ok) {
-          throw new Error(JSON.stringify(response, null, 2));
+          alert(response.message || '再読み込みしてください。');
+          return showAdminDashboard();
         }
 
         const slotHandlingLabel = response.slot_handling === 'keep_open'
